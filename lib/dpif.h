@@ -783,6 +783,10 @@ int dpif_execute(struct dpif *, struct dpif_execute *);
 struct dpif_op {
     enum dpif_op_type type;
     int error;
+    int offload_result; /* Result from the offload provider, independently of
+                         * the kernel datapath result in 'error'.  Set to
+                         * EAGAIN if the offload was transiently rejected (e.g.
+                         * the upstream TC chain is not yet registered). */
     union {
         struct dpif_flow_put flow_put;
         struct dpif_flow_del flow_del;

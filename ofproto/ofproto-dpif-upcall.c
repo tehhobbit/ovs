@@ -346,6 +346,7 @@ struct udpif_key {
 #define OFFL_REBAL_INTVL_MSEC  3000	/* dynamic offload rebalance freq */
     struct netdev *in_netdev;		/* in_odp_port's netdev */
     bool offloaded;			/* True if flow is offloaded */
+    bool offload_eagain;		/* Offload retry needed (EAGAIN) */
     uint64_t flow_pps_rate;		/* Packets-Per-Second rate */
     long long int flow_time;		/* last pps update time */
     uint64_t flow_packets;		/* #pkts seen in interval */
@@ -1754,6 +1755,11 @@ handle_upcalls(struct udpif *udpif, struct upcall *upcalls,
             } else if (ukey->state < UKEY_OPERATIONAL) {
                 transition_ukey(ukey, UKEY_OPERATIONAL);
             }
+            /* Mark the ukey for offload retry if the recirc chain was
+             * not yet registered in TC. */
+            if (ops[i].dop.offload_result == EAGAIN) {
+                ukey->offload_eagain = true;
+            }
             ovs_mutex_unlock(&ukey->mutex);
         }
     }
@@ -1843,6 +1849,7 @@ ukey_create__(const struct nlattr *key, size_t key_len,
     ukey->xcache = NULL;
 
     ukey->offloaded = false;
+    ukey->offload_eagain = false;
     ukey->in_netdev = NULL;
     ukey->flow_packets = ukey->flow_backlog_packets = 0;
 
@@ -2559,6 +2566,13 @@ push_dp_ops(struct udpif *udpif, struct ukey_op *ops, size_t n_ops)
     for (i = 0; i < n_ops; i++) {
         struct ukey_op *op = &ops[i];
 
+        /* Re-mark for offload retry if recirc chain still not in TC. */
+        if (op->ukey && op->dop.offload_result == EAGAIN) {
+            ovs_mutex_lock(&op->ukey->mutex);
+            op->ukey->offload_eagain = true;
+            ovs_mutex_unlock(&op->ukey->mutex);
+        }
+
         if (op->dop.error) {
             if (op->ukey) {
                 ovs_mutex_lock(&op->ukey->mutex);
@@ -2974,6 +2988,10 @@ revalidate(struct revalidator *revalidator)
                 /* Takes ownership of 'recircs'. */
                 reval_op_init(&ops[n_ops++], result, udpif, ukey, &recircs,
                               &odp_actions);
+            } else if (ukey->offload_eagain) {
+                /* Retry offloading; the recirc chain may now be in TC. */
+                ukey->offload_eagain = false;
+                put_op_init(&ops[n_ops++], ukey, DPIF_FP_MODIFY);
             }
             ovs_mutex_unlock(&ukey->mutex);
         }

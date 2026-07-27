@@ -40,6 +40,7 @@
 %define _rundir /run
 %endif
 
+%define crusoerel crusoe0
 %{!?release_number:%define release_number 1}
 
 Name: openvswitch
@@ -51,8 +52,8 @@ Version: @VERSION@
 # Nearly all of openvswitch is ASL 2.0.  The bugtool is LGPLv2+, and the
 # lib/sflow*.[ch] files are SISSL
 License: ASL 2.0 and LGPLv2+ and SISSL
-Release: %{release_number}%{?dist}
-Source: http://openvswitch.org/releases/%{name}-%{version}.tar.gz
+Release: %{release_number}.%{crusoerel}%{?dist}
+Source: https://gitlab-ci-token:%{ci_job_token}@gitlab.com/crusoeenergy/infrastructure/sre/third-party/openvswitch/-/archive/@OVS_TAG@/openvswitch-@VERSION@.tar.gz
 
 BuildRequires: gcc gcc-c++
 BuildRequires: autoconf automake libtool
