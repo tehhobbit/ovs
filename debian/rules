@@ -17,6 +17,8 @@ PARALLEL =
 endif
 
 DEB_HOST_ARCH?=$(shell dpkg-architecture -qDEB_HOST_ARCH)
+DEB_VERSION := $(shell dpkg-parsechangelog -S Version)
+DEB_REVISION := $(shell echo $(DEB_VERSION) | cut -d- -f2-)
 
 override_dh_auto_configure:
 	test -d _debian || mkdir _debian
@@ -26,6 +28,7 @@ override_dh_auto_configure:
 					--enable-ssl \
 					--disable-afxdp \
 					--sysconfdir=/etc \
+					--with-version-suffix=-$(DEB_REVISION) \
 					$(DATAPATH_CONFIGURE_OPTS) \
 					$(EXTRA_CONFIGURE_OPTS) \
 					)
@@ -39,6 +42,7 @@ ifeq (,$(filter nodpdk, $(DEB_BUILD_OPTIONS)))
 					--disable-afxdp \
 					--with-dpdk=shared \
 					--sysconfdir=/etc \
+					--with-version-suffix=-$(DEB_REVISION) \
 					$(DATAPATH_CONFIGURE_OPTS) \
 					$(EXTRA_CONFIGURE_OPTS) \
 					)

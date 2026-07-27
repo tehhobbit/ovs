@@ -1340,8 +1340,15 @@ dpif_operate(struct dpif *dpif, struct dpif_op **ops, size_t n_ops,
         for (i = 0; i < n_ops; i++) {
             struct dpif_op *op = ops[i];
             op->error = EINVAL;
+            op->offload_result = 0;
         }
         return;
+    }
+
+    /* Initialize offload_result for all ops; the offload provider may set
+     * it to EAGAIN if the flow cannot be offloaded yet. */
+    for (size_t i = 0; i < n_ops; i++) {
+        ops[i]->offload_result = 0;
     }
 
     while (n_ops > 0) {

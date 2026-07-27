@@ -2337,7 +2337,8 @@ parse_flow_put(struct dpif_netlink *dpif, struct dpif_flow_put *put)
             }
             netdev_set_hw_info(oor_netdev, HW_INFO_TYPE_OOR, true);
         }
-        level = (err == ENOSPC || err == EOPNOTSUPP) ? VLL_DBG : VLL_ERR;
+        level = (err == ENOSPC || err == EOPNOTSUPP
+                 || err == EAGAIN) ? VLL_DBG : VLL_ERR;
         VLOG_RL(&rl, level, "failed to offload flow: %s: %s",
                 ovs_strerror(err),
                 (oor_netdev ? oor_netdev->name : dev->name));
@@ -2455,6 +2456,14 @@ dpif_netlink_operate(struct dpif *dpif_, struct dpif_op **ops, size_t n_ops,
                 struct dpif_op *op = ops[i++];
 
                 err = try_send_to_netdev(dpif, op);
+                if (err == EAGAIN) {
+                    /* The recirc ID matched by this flow is not yet
+                     * registered in TC (no upstream flow has a goto action
+                     * for this chain).  Surface via offload_result so the
+                     * revalidator can retry.  The flow still falls through
+                     * to the kernel datapath (dp:ovs). */
+                    op->offload_result = EAGAIN;
+                }
                 if (err && err != EEXIST) {
                     if (offload_type == DPIF_OFFLOAD_ALWAYS) {
                         /* We got an error while offloading an op. Since

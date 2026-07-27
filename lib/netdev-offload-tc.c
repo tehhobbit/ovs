@@ -2348,7 +2348,12 @@ netdev_tc_flow_put(struct netdev *netdev, struct match *match,
         if (!ccmap_find(&used_chains, chain)) {
             VLOG_DBG_RL(&rl, "match for chain %u failed due to non-existing "
                         "goto chain action", chain);
-            return EOPNOTSUPP;
+            /* Return EAGAIN rather than EOPNOTSUPP: the chain may not be
+             * registered yet because the upstream flow install is still in
+             * progress.  Unlike EOPNOTSUPP, EAGAIN causes the flow to be
+             * installed in the kernel datapath (dp:ovs) and the TC offload
+             * will be retried by the revalidator on the next cycle. */
+            return EAGAIN;
         }
     }
 
