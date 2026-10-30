@@ -40,7 +40,7 @@
 %define _rundir /run
 %endif
 
-%define crusoerel crusoe0
+%define crusoerel crusoe1
 %{!?release_number:%define release_number 1}
 
 Name: openvswitch

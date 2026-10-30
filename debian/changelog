@@ -1,3 +1,10 @@
+openvswitch (3.6.3-1.crusoe1) unstable; urgency=low
+   [ Crusoe Open vSwitch team ]
+   * SDN-2712: Fix ovs-vswitchd abort in the tc flow dump when a flow's
+     actions exceed the fixed-size buffer (seen with dpctl/dump-flows).
+
+ -- Crusoe Open vSwitch team  Fri, 30 Oct 2026 14:16:30 +0100
+
 openvswitch (3.6.3-1.crusoe0) unstable; urgency=low
    [ Crusoe Open vSwitch team ]
    * New upstream version with crusoe0 tag
