@@ -1727,7 +1727,13 @@ struct dpif_netlink_flow_dump_thread {
     /* (Key/Mask/Actions) Buffers for netdev dumping */
     struct odputil_keybuf keybuf[FLOW_DUMP_MAX_BATCH];
     struct odputil_keybuf maskbuf[FLOW_DUMP_MAX_BATCH];
+    /* Actions have no upper bound comparable to ODPUTIL_FLOW_KEY_BYTES: a
+     * single tc flower rule may carry up to TCA_ACT_MAX_PRIO actions, each
+     * translating into a tunnel push, a masked set, a ct or an output.  The
+     * fixed-size 'actbuf' is therefore only a stub; 'act' grows onto the
+     * heap when a flow does not fit. */
     struct odputil_keybuf actbuf[FLOW_DUMP_MAX_BATCH];
+    struct ofpbuf act[FLOW_DUMP_MAX_BATCH];
 };
 
 static struct dpif_netlink_flow_dump_thread *
@@ -1749,6 +1755,10 @@ dpif_netlink_flow_dump_thread_create(struct dpif_flow_dump *dump_)
     thread->nl_actions = NULL;
     thread->netdev_dump_idx = 0;
     thread->netdev_done = !(thread->netdev_dump_idx < dump->netdev_dumps_num);
+    for (int i = 0; i < FLOW_DUMP_MAX_BATCH; i++) {
+        ofpbuf_use_stub(&thread->act[i], &thread->actbuf[i],
+                        sizeof thread->actbuf[i]);
+    }
 
     return &thread->up;
 }
@@ -1759,6 +1769,9 @@ dpif_netlink_flow_dump_thread_destroy(struct dpif_flow_dump_thread *thread_)
     struct dpif_netlink_flow_dump_thread *thread
         = dpif_netlink_flow_dump_thread_cast(thread_);
 
+    for (int i = 0; i < FLOW_DUMP_MAX_BATCH; i++) {
+        ofpbuf_uninit(&thread->act[i]);
+    }
     ofpbuf_uninit(&thread->nl_flows);
     ofpbuf_delete(thread->nl_actions);
     free(thread);
@@ -1901,8 +1914,8 @@ dpif_netlink_flow_dump_next(struct dpif_flow_dump_thread *thread_,
     while (!thread->netdev_done && n_flows < max_flows) {
         struct odputil_keybuf *maskbuf = &thread->maskbuf[n_flows];
         struct odputil_keybuf *keybuf = &thread->keybuf[n_flows];
-        struct odputil_keybuf *actbuf = &thread->actbuf[n_flows];
-        struct ofpbuf key, mask, act;
+        struct ofpbuf *act = &thread->act[n_flows];
+        struct ofpbuf key, mask;
         struct dpif_flow *f = &flows[n_flows];
         int cur = thread->netdev_dump_idx;
         struct netdev_flow_dump *netdev_dump = dump->netdev_dumps[cur];
@@ -1914,13 +1927,12 @@ dpif_netlink_flow_dump_next(struct dpif_flow_dump_thread *thread_,
         bool has_next;
 
         ofpbuf_use_stack(&key, keybuf, sizeof *keybuf);
-        ofpbuf_use_stack(&act, actbuf, sizeof *actbuf);
         ofpbuf_use_stack(&mask, maskbuf, sizeof *maskbuf);
         has_next = netdev_flow_dump_next(netdev_dump, &match,
                                         &actions, &stats, &attrs,
                                         &ufid,
                                         &thread->nl_flows,
-                                        &act);
+                                        act);
         if (has_next) {
             dpif_netlink_netdev_match_to_dpif_flow(&match,
                                                    &key, &mask,
@@ -2224,10 +2236,12 @@ parse_flow_get(struct dpif_netlink *dpif, struct dpif_flow_get *get)
     struct ofpbuf key, mask, act;
     int err;
 
-    ofpbuf_use_stack(&buf, &act_buf, sizeof act_buf);
+    /* Stub, not stack: the translated actions may exceed 'act_buf'. */
+    ofpbuf_use_stub(&buf, &act_buf, sizeof act_buf);
     err = netdev_ports_flow_get(dpif_type_str, &match, &actions, get->ufid,
                                 &stats, &attrs, &buf);
     if (err) {
+        ofpbuf_uninit(&buf);
         return err;
     }
 
@@ -2244,6 +2258,7 @@ parse_flow_get(struct dpif_netlink *dpif, struct dpif_flow_get *get)
     ofpbuf_put(get->buffer, nl_attr_get(actions), nl_attr_get_size(actions));
     dpif_flow->actions = ofpbuf_at(get->buffer, 0, 0);
     dpif_flow->actions_len = nl_attr_get_size(actions);
+    ofpbuf_uninit(&buf);
 
     return 0;
 }
