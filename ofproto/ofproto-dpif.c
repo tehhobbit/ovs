@@ -670,6 +670,7 @@ type_wait(const char *type)
     }
 
     dpif_wait(backer->dpif);
+    udpif_wait(backer->udpif);
 }
 
 /* Basic life-cycle. */

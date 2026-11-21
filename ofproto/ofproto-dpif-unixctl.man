@@ -25,6 +25,50 @@ they are different and considerably simpler flows maintained by the
 datapath module.  If you wish to see the OpenFlow flow entries, use
 \fBovs\-ofctl dump\-flows\fR.
 .
+.IP "\fBupcall/dump\-ukeys\fR [\fIdp\fR]"
+Prints the datapath flows in datapath \fIdp\fR, in the same format as
+\fBdpctl/dump\-flows \-m\fR.  \fIdp\fR may be omitted if only one
+datapath exists.
+.IP
+Unlike \fBdpctl/dump\-flows\fR, this command does not dump the datapath.
+It reads the flow cache that the revalidator threads already maintain,
+so it is much cheaper and is suitable for frequent polling.  The
+statistics are the ones read during the last revalidation round, so a
+flow installed since then shows none yet.
+.
+.IP "\fBupcall/watch\-ukeys\fR [\fBclient=\fIname\fR] [\fBsince=\fIseq\fR] [\fIdp\fR]"
+Like \fBupcall/dump\-ukeys\fR, but prints only what changed in datapath
+\fIdp\fR since an earlier reply, in the manner of an OVSDB monitor.  The
+first line of a reply is \fBseq:\fIseq\fR, the value to pass as
+\fBsince=\fIseq\fR in the next request.  The other lines start with:
+.RS
+.IP "\fBresync\fR"
+The reply is a full snapshot: forget all flows.  Sent when
+\fBsince\fR is missing, unknown or too old.
+.IP "\fBnew\fR"
+A flow, in the format of \fBdpctl/dump\-flows \-m\fR.
+.IP "\fBmod\fR"
+The ufid and new statistics of a flow already reported.
+.IP "\fBdel\fR"
+A flow deleted from the datapath, with its final statistics: only the
+ufid if the flow was reported before, otherwise the whole flow.
+.RE
+.IP
+A request for the revalidation round in progress waits until the round
+ends, so calling this command in a loop returns one reply per round,
+and deleted flows are reported with their final statistics however short
+their life.  Lines may repeat: treat \fBnew\fR and \fBmod\fR as updates
+and \fBdel\fR as a removal of a flow that may be unknown, applied in
+order, since a flow deleted and installed again keeps its ufid.
+.IP
+Deleted flows are kept only while a request waits or the last reply was
+within the last minute, and replies take them out, so a datapath has one
+watcher.  While it is active, requests with another \fBclient\fR name
+(the default is empty) fail, so that an operator cannot take deletions
+from a collector; \fBupcall/dump\-ukeys\fR is always safe to use.
+\fBsince\fR must be the \fIseq\fR of the latest reply: after a lost
+reply, the watcher gets a resync.
+.
 .IP "\fBdpif/del\-flows \fIdp\fR"
 Deletes all flow entries from datapath \fIdp\fR's flow table and
 underlying datapath implementation (e.g., kernel datapath module).

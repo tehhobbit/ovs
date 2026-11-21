@@ -68,6 +68,7 @@ COVERAGE_DEFINE(upcall_flow_limit_reduced);
 COVERAGE_DEFINE(upcall_flow_limit_scaled);
 COVERAGE_DEFINE(upcall_ukey_contention);
 COVERAGE_DEFINE(upcall_ukey_replace);
+COVERAGE_DEFINE(upcall_watch_overflow);
 
 /* A thread that reads upcalls from dpif, forwards each upcall's packet,
  * and possibly sets up a kernel flow as a cache. */
@@ -194,8 +195,80 @@ struct udpif {
                                           conns[n_conns-1] was stored. */
     size_t n_conns;                    /* Number of connections waiting. */
 
+    /* upcall/watch-ukeys.  The main thread queues requests on 'watch_jobs'.
+     * The watch thread waits for the round each one needs, formats the reply
+     * and moves it to 'watch_done', where the main thread picks it up to send
+     * it.  The deletion log is filled by whichever thread deletes datapath
+     * flows (revalidators, or the main thread on a purge) and read by the
+     * watch thread.  The lists and the log are under 'watch_mutex'.  Nothing
+     * here is touched by handlers. */
+    pthread_t watch_thread;
+    bool watch_thread_running;         /* Main thread only. */
+    struct latch watch_exit_latch;
+    struct seq *watch_jobs_seq;        /* Changed when a job is queued. */
+    struct seq *watch_done_seq;        /* Changed when a reply is ready. */
+    uint64_t watch_done_seqno;         /* Main thread only. */
+    char *watch_owner;                 /* Main thread only: 'client' of the
+                                        * watcher, which keeps the datapath
+                                        * while it is active. */
+    atomic_count watch_n_jobs;         /* Watch requests not yet answered:
+                                        * the log is kept while there are
+                                        * any. */
+    atomic_llong watch_last_msec;      /* Time of the last request, 0 if
+                                        * none: the log is kept only while
+                                        * a client is watching. */
+    atomic_uint64_t watch_session;     /* 'seq' of the last resync reply:
+                                        * a ukey with a 'watch_seq' below
+                                        * it is unknown to the watcher. */
+    struct ovs_mutex watch_mutex;
+    struct ovs_list watch_jobs OVS_GUARDED_BY(watch_mutex);
+    struct ovs_list watch_done OVS_GUARDED_BY(watch_mutex);
+    struct watch_del *watch_dels OVS_GUARDED_BY(watch_mutex);
+    size_t n_watch_dels OVS_GUARDED_BY(watch_mutex);
+    size_t allocated_watch_dels OVS_GUARDED_BY(watch_mutex);
+    uint64_t watch_log_start OVS_GUARDED_BY(watch_mutex);
+                                       /* Deletions are complete from this
+                                        * round on. */
+    uint64_t watch_last_seq OVS_GUARDED_BY(watch_mutex);
+                                       /* 'seq' of the last watch reply, the
+                                        * only 'since' that the log covers. */
+
     long long int offload_rebalance_time;  /* Time of last offload rebalance */
 };
+
+/* A datapath flow deleted while upcall/watch-ukeys was in use, kept until
+ * the watcher has read past 'del_seq'. */
+struct watch_del {
+    ovs_u128 ufid;
+    unsigned pmd_id;
+    bool offloaded;
+    const char *dp_layer;
+    struct dpif_flow_stats stats;  /* Final statistics. */
+    uint64_t del_seq;              /* Round the flow was deleted in. */
+
+    /* Key, mask and actions, copied only for a flow that no reply reported
+     * as "new" to the current watcher, otherwise NULL. */
+    struct ofpbuf *def;
+    size_t key_len;
+    size_t mask_len;
+};
+
+/* A watch-ukeys or dump-ukeys request.  The main thread fills in everything
+ * but 'reply', which the watch thread builds. */
+struct watch_job {
+    struct ovs_list list_node;     /* In 'watch_jobs' or 'watch_done'. */
+    struct unixctl_conn *conn;
+    bool dump;                     /* upcall/dump-ukeys: ready at once, and
+                                    * touches no watch state. */
+    uint64_t since;
+    bool resync;
+    struct hmap portno_names;      /* For formatting, from the main thread,
+                                    * which owns the dpif port dump. */
+    struct ds reply;
+};
+
+/* Keep the deletion log only while a client has asked within this long. */
+#define WATCH_IDLE_MSEC (60 * 1000)
 
 enum upcall_type {
     BAD_UPCALL,                 /* Some kind of bug somewhere. */
@@ -321,6 +394,15 @@ struct udpif_key {
     long long int created OVS_GUARDED;        /* Estimate of creation time. */
     uint64_t dump_seq OVS_GUARDED;            /* Tracks udpif->dump_seq. */
     uint64_t reval_seq OVS_GUARDED;           /* Tracks udpif->reval_seq. */
+    uint64_t op_seq OVS_GUARDED;              /* 'dump_seq' of the first
+                                               * revalidator dump that saw
+                                               * this flow, 0 if none. */
+    uint64_t stats_seq OVS_GUARDED;           /* 'dump_seq' of the last
+                                               * change to 'stats',
+                                               * 'offloaded' or 'dp_layer'. */
+    uint64_t watch_seq OVS_GUARDED;           /* 'seq' of the watch reply
+                                               * that reported this flow as
+                                               * "new", 0 if none. */
     enum ukey_state state OVS_GUARDED;        /* Tracks ukey lifetime. */
     uint32_t missed_dumps OVS_GUARDED;        /* Missed consecutive dumps. */
 
@@ -403,6 +485,16 @@ static void upcall_unixctl_resume(struct unixctl_conn *conn, int argc,
 
 static void upcall_unixctl_ofproto_detrace(struct unixctl_conn *, int argc,
                                            const char *argv[], void *aux);
+static void upcall_unixctl_dump_ukeys(struct unixctl_conn *, int argc,
+                                      const char *argv[], void *aux);
+static void upcall_unixctl_watch_ukeys(struct unixctl_conn *, int argc,
+                                       const char *argv[], void *aux);
+static void watch_reply(struct udpif *, struct watch_job *);
+static void watch_job_destroy(struct watch_job *);
+static void udpif_watch_stop(struct udpif *);
+static void udpif_watch_queue(struct udpif *, struct watch_job *);
+static void watch_log_clear(struct udpif *)
+    OVS_REQUIRES(udpif->watch_mutex);
 
 static struct udpif_key *ukey_create_from_upcall(struct upcall *,
                                                  struct flow_wildcards *);
@@ -482,6 +574,11 @@ udpif_init(void)
                                  upcall_unixctl_resume, NULL);
         unixctl_command_register("ofproto/detrace", "UFID [pmd=PMD-ID]", 1, 2,
                                  upcall_unixctl_ofproto_detrace, NULL);
+        unixctl_command_register("upcall/dump-ukeys", "[dp]", 0, 1,
+                                 upcall_unixctl_dump_ukeys, NULL);
+        unixctl_command_register("upcall/watch-ukeys",
+                                 "[client=NAME] [since=SEQ] [dp]",
+                                 0, 3, upcall_unixctl_watch_ukeys, NULL);
         ovsthread_once_done(&once);
     }
 }
@@ -503,6 +600,16 @@ udpif_create(struct dpif_backer *backer, struct dpif *dpif)
     atomic_init(&udpif->n_flows, 0);
     atomic_init(&udpif->n_flows_timestamp, LLONG_MIN);
     ovs_mutex_init(&udpif->n_flows_mutex);
+    atomic_init(&udpif->watch_last_msec, 0);
+    atomic_init(&udpif->watch_session, 0);
+    ovs_mutex_init(&udpif->watch_mutex);
+    latch_init(&udpif->watch_exit_latch);
+    udpif->watch_jobs_seq = seq_create();
+    udpif->watch_done_seq = seq_create();
+    udpif->watch_done_seqno = seq_read(udpif->watch_done_seq);
+    atomic_count_init(&udpif->watch_n_jobs, 0);
+    ovs_list_init(&udpif->watch_jobs);
+    ovs_list_init(&udpif->watch_done);
     udpif->ukeys = xmalloc(N_UMAPS * sizeof *udpif->ukeys);
     for (int i = 0; i < N_UMAPS; i++) {
         cmap_init(&udpif->ukeys[i].cmap);
@@ -528,12 +635,35 @@ udpif_run(struct udpif *udpif)
         udpif->conns = NULL;
         udpif->n_conns = 0;
     }
+
+    uint64_t done_seqno = seq_read(udpif->watch_done_seq);
+    if (done_seqno != udpif->watch_done_seqno) {
+        struct ovs_list replies = OVS_LIST_INITIALIZER(&replies);
+        struct watch_job *job;
+
+        /* Send the replies that the watch thread has formatted. */
+        udpif->watch_done_seqno = done_seqno;
+        ovs_mutex_lock(&udpif->watch_mutex);
+        ovs_list_push_back_all(&replies, &udpif->watch_done);
+        ovs_mutex_unlock(&udpif->watch_mutex);
+        LIST_FOR_EACH_POP (job, list_node, &replies) {
+            unixctl_command_reply(job->conn, ds_cstr(&job->reply));
+            watch_job_destroy(job);
+        }
+    }
+}
+
+void
+udpif_wait(struct udpif *udpif)
+{
+    seq_wait(udpif->watch_done_seq, udpif->watch_done_seqno);
 }
 
 void
 udpif_destroy(struct udpif *udpif)
 {
     udpif_stop_threads(udpif, false);
+    udpif_watch_stop(udpif);
 
     dpif_register_dp_purge_cb(udpif->dpif, NULL, udpif);
     dpif_register_upcall_cb(udpif->dpif, NULL, udpif);
@@ -549,6 +679,16 @@ udpif_destroy(struct udpif *udpif)
     }
     free(udpif->ukeys);
     udpif->ukeys = NULL;
+
+    ovs_mutex_lock(&udpif->watch_mutex);
+    watch_log_clear(udpif);
+    free(udpif->watch_dels);
+    ovs_mutex_unlock(&udpif->watch_mutex);
+    ovs_mutex_destroy(&udpif->watch_mutex);
+    latch_destroy(&udpif->watch_exit_latch);
+    free(udpif->watch_owner);
+    seq_destroy(udpif->watch_jobs_seq);
+    seq_destroy(udpif->watch_done_seq);
 
     ovs_list_remove(&udpif->list_node);
     latch_destroy(&udpif->exit_latch);
@@ -1838,6 +1978,9 @@ ukey_create__(const struct nlattr *key, size_t key_len,
     ovs_mutex_init(&ukey->mutex);
     ukey->dump_seq = 0;     /* Not yet dumped */
     ukey->reval_seq = reval_seq;
+    ukey->op_seq = 0;
+    ukey->stats_seq = 0;
+    ukey->watch_seq = 0;
     ukey->state = UKEY_CREATED;
     ukey->state_thread = ovsthread_id_self();
     ukey->state_where = OVS_SOURCE_LOCATOR;
@@ -2551,10 +2694,119 @@ put_op_init(struct ukey_op *op, struct udpif_key *ukey,
 
 /* Executes datapath operations 'ops' and attributes stats retrieved from the
  * datapath as part of those operations. */
+/* True while a client uses upcall/watch-ukeys on 'udpif': a request waits
+ * for its reply, or the last reply was within WATCH_IDLE_MSEC.  The deletion
+ * log is kept only then. */
+static bool
+udpif_watch_active(struct udpif *udpif)
+{
+    long long int last;
+
+    if (atomic_count_get(&udpif->watch_n_jobs)) {
+        return true;
+    }
+    atomic_read_relaxed(&udpif->watch_last_msec, &last);
+    return last && time_msec() - last < WATCH_IDLE_MSEC;
+}
+
+/* True if a reply to the current watcher reported 'ukey' as "new". */
+static bool
+watch_ukey_reported(struct udpif *udpif, const struct udpif_key *ukey)
+    OVS_REQUIRES(ukey->mutex)
+{
+    uint64_t session;
+
+    atomic_read_relaxed(&udpif->watch_session, &session);
+    return ukey->watch_seq && ukey->watch_seq >= session;
+}
+
+/* Fills 'del' from 'ukey', whose datapath flow is being deleted with final
+ * statistics 'final', or NULL when the flow was already gone and the last
+ * known statistics are all there is.  The key, mask and actions are copied
+ * only when the watcher has not seen the flow.  A ukey being deleted is
+ * no longer UKEY_OPERATIONAL, so no reply reports it after this. */
+static void
+watch_del_init(struct udpif *udpif, struct watch_del *del,
+               struct udpif_key *ukey, const struct dpif_flow_stats *final,
+               uint64_t del_seq)
+    OVS_REQUIRES(ukey->mutex)
+{
+    del->ufid = ukey->ufid;
+    del->pmd_id = ukey->pmd_id;
+    del->offloaded = ukey->offloaded;
+    del->dp_layer = ukey->dp_layer;
+    del->stats = ukey->stats;
+    if (final) {
+        del->stats.n_packets = final->n_packets;
+        del->stats.n_bytes = final->n_bytes;
+        del->stats.used = MAX(final->used, ukey->stats.used);
+        del->stats.tcp_flags |= final->tcp_flags;
+    }
+    del->del_seq = del_seq;
+    del->def = NULL;
+    del->key_len = 0;
+    del->mask_len = 0;
+
+    if (!watch_ukey_reported(udpif, ukey)) {
+        const struct nlattr *actions;
+        size_t actions_len;
+
+        ukey_get_actions(ukey, &actions, &actions_len);
+        del->def = ofpbuf_new(ukey->key_len + ukey->mask_len + actions_len);
+        ofpbuf_put(del->def, ukey->key, ukey->key_len);
+        ofpbuf_put(del->def, ukey->mask, ukey->mask_len);
+        ofpbuf_put(del->def, actions, actions_len);
+        del->key_len = ukey->key_len;
+        del->mask_len = ukey->mask_len;
+    }
+}
+
+static void
+watch_log_clear(struct udpif *udpif)
+    OVS_REQUIRES(udpif->watch_mutex)
+{
+    for (size_t i = 0; i < udpif->n_watch_dels; i++) {
+        ofpbuf_delete(udpif->watch_dels[i].def);
+    }
+    udpif->n_watch_dels = 0;
+}
+
+/* Appends 'n' deletions to the log.  The log is bounded: when the watcher
+ * falls too far behind it is dropped, and the watcher has to resync. */
+static void
+watch_log_append(struct udpif *udpif, struct watch_del *dels, size_t n)
+{
+    size_t max = MAX(2 * (size_t) ofproto_flow_limit, 10000);
+
+    ovs_mutex_lock(&udpif->watch_mutex);
+    if (udpif->n_watch_dels + n > max) {
+        COVERAGE_INC(upcall_watch_overflow);
+        watch_log_clear(udpif);
+        for (size_t i = 0; i < n; i++) {
+            ofpbuf_delete(dels[i].def);
+        }
+        udpif->watch_log_start = seq_read(udpif->dump_seq) + 1;
+    } else {
+        while (udpif->n_watch_dels + n > udpif->allocated_watch_dels) {
+            udpif->watch_dels = x2nrealloc(udpif->watch_dels,
+                                           &udpif->allocated_watch_dels,
+                                           sizeof *udpif->watch_dels);
+        }
+        memcpy(&udpif->watch_dels[udpif->n_watch_dels], dels,
+               n * sizeof *dels);
+        udpif->n_watch_dels += n;
+    }
+    ovs_mutex_unlock(&udpif->watch_mutex);
+}
+
 static void
 push_dp_ops(struct udpif *udpif, struct ukey_op *ops, size_t n_ops)
 {
     struct dpif_op *opsp[REVALIDATE_MAX_BATCH];
+    struct watch_del dels[REVALIDATE_MAX_BATCH];
+    bool watch = udpif_watch_active(udpif);
+    uint64_t del_seq = watch ? seq_read(udpif->dump_seq) : 0;
+    size_t n_dels = 0;
     size_t i;
 
     ovs_assert(n_ops <= REVALIDATE_MAX_BATCH);
@@ -2578,6 +2830,13 @@ push_dp_ops(struct udpif *udpif, struct ukey_op *ops, size_t n_ops)
                 ovs_mutex_lock(&op->ukey->mutex);
                 if (op->dop.type == DPIF_OP_FLOW_DEL) {
                     transition_ukey(op->ukey, UKEY_EVICTED);
+                    if (watch && op->ukey->op_seq) {
+                        /* Already gone: the last known statistics are the
+                         * final ones.  A flow never dumped may never have
+                         * been installed, so it is left out. */
+                        watch_del_init(udpif, &dels[n_dels++], op->ukey,
+                                       NULL, del_seq);
+                    }
                 } else {
                     /* Modification of the flow failed. */
                     transition_ukey(op->ukey, UKEY_INCONSISTENT);
@@ -2600,6 +2859,10 @@ push_dp_ops(struct udpif *udpif, struct ukey_op *ops, size_t n_ops)
         if (op->ukey) {
             ovs_mutex_lock(&op->ukey->mutex);
             transition_ukey(op->ukey, UKEY_EVICTED);
+            if (watch) {
+                watch_del_init(udpif, &dels[n_dels++], op->ukey, stats,
+                               del_seq);
+            }
             push->used = MAX(stats->used, op->ukey->stats.used);
             push->tcp_flags = stats->tcp_flags | op->ukey->stats.tcp_flags;
             push->n_packets = stats->n_packets - op->ukey->stats.n_packets;
@@ -2651,6 +2914,10 @@ push_dp_ops(struct udpif *udpif, struct ukey_op *ops, size_t n_ops)
                 }
             }
         }
+    }
+
+    if (n_dels) {
+        watch_log_append(udpif, dels, n_dels);
     }
 }
 
@@ -2916,6 +3183,11 @@ revalidate(struct revalidator *revalidator)
                 continue;
             }
 
+            /* For upcall/watch-ukeys: what this round may change. */
+            struct dpif_flow_stats prev_stats = ukey->stats;
+            const char *prev_dp_layer = ukey->dp_layer;
+            bool prev_offloaded = ukey->offloaded;
+
             ukey->offloaded = f->attrs.offloaded;
             if (!ukey->dp_layer
                 || (!dpif_synced_dp_layers(udpif->dpif)
@@ -2957,6 +3229,9 @@ revalidate(struct revalidator *revalidator)
             if (ukey->state <= UKEY_OPERATIONAL) {
                 /* The flow is now confirmed to be in the datapath. */
                 transition_ukey(ukey, UKEY_OPERATIONAL);
+                if (!ukey->op_seq) {
+                    ukey->op_seq = dump_seq;
+                }
             } else {
                 VLOG_INFO("Unexpected ukey transition from state %d "
                           "(last transitioned from thread %u at %s)",
@@ -2976,6 +3251,14 @@ revalidate(struct revalidator *revalidator)
                                          reval_seq, &recircs, &del_reason);
             }
             ukey->dump_seq = dump_seq;
+            if (ukey->stats.n_packets != prev_stats.n_packets
+                || ukey->stats.n_bytes != prev_stats.n_bytes
+                || ukey->stats.used != prev_stats.used
+                || ukey->stats.tcp_flags != prev_stats.tcp_flags
+                || ukey->offloaded != prev_offloaded
+                || ukey->dp_layer != prev_dp_layer) {
+                ukey->stats_seq = dump_seq;
+            }
 
             if (netdev_is_offload_rebalance_policy_enabled() &&
                 result != UKEY_DELETE) {
@@ -3416,6 +3699,619 @@ upcall_unixctl_ofproto_detrace(struct unixctl_conn *conn, int argc,
     }
     unixctl_command_reply(conn, ds_cstr(&ds));
     ds_destroy(&ds);
+}
+
+/* Appends statistics, offload state and datapath layer in the format of
+ * "dpctl/dump-flows -m". */
+static void
+format_flow_stats(struct ds *ds, const struct dpif_flow_stats *stats,
+                  const char *dp_layer, bool offloaded)
+{
+    dpif_flow_stats_format(stats, ds);
+    if (offloaded) {
+        if (dp_layer && !strcmp(dp_layer, "ovs")) {
+            ds_put_cstr(ds, ", offloaded:partial");
+        } else {
+            ds_put_cstr(ds, ", offloaded:yes");
+        }
+    }
+    if (dp_layer) {
+        ds_put_format(ds, ", dp:%s", dp_layer);
+    }
+}
+
+/* Appends a flow and a new line in the format of "dpctl/dump-flows -m". */
+static void
+format_flow(struct ds *ds, const ovs_u128 *ufid, bool ufid_present,
+            const struct nlattr *key, size_t key_len,
+            const struct nlattr *mask, size_t mask_len,
+            const struct nlattr *actions, size_t actions_len,
+            const struct dpif_flow_stats *stats, const char *dp_layer,
+            bool offloaded, const struct hmap *portno_names)
+{
+    if (ufid_present) {
+        odp_format_ufid(ufid, ds);
+        ds_put_cstr(ds, ", ");
+    }
+    odp_flow_format(key, key_len, mask, mask_len, portno_names, ds, true,
+                    false);
+    ds_put_cstr(ds, ", ");
+    format_flow_stats(ds, stats, dp_layer, offloaded);
+    ds_put_cstr(ds, ", actions:");
+    format_odp_actions(ds, actions, actions_len, portno_names);
+    ds_put_char(ds, '\n');
+}
+
+/* The guarded members of a ukey that the dump and watch commands print,
+ * copied under 'ukey->mutex' so that formatting happens without it. */
+struct ukey_snapshot {
+    enum ukey_state state;
+    struct dpif_flow_stats stats;
+    const char *dp_layer;
+    bool offloaded;
+    uint64_t op_seq;
+    uint64_t stats_seq;
+};
+
+static void
+ukey_snapshot__(struct udpif_key *ukey, struct ukey_snapshot *snap)
+    OVS_REQUIRES(ukey->mutex)
+{
+    snap->state = ukey->state;
+    snap->stats = ukey->stats;
+    snap->dp_layer = ukey->dp_layer;
+    snap->offloaded = ukey->offloaded;
+    snap->op_seq = ukey->op_seq;
+    snap->stats_seq = ukey->stats_seq;
+
+    /* udpif_update_used() stores the ukey creation time as 'used' for flows
+     * that never matched a packet in the datapath.  Report those as never
+     * used, like the datapath does. */
+    if (!snap->stats.n_packets) {
+        snap->stats.used = 0;
+    }
+}
+
+static void
+ukey_snapshot(struct udpif_key *ukey, struct ukey_snapshot *snap)
+    OVS_EXCLUDED(ukey->mutex)
+{
+    ovs_mutex_lock(&ukey->mutex);
+    ukey_snapshot__(ukey, snap);
+    ovs_mutex_unlock(&ukey->mutex);
+}
+
+static void
+ukey_format(struct ds *ds, struct udpif_key *ukey,
+            const struct ukey_snapshot *snap,
+            const struct hmap *portno_names)
+{
+    const struct nlattr *actions;
+    size_t actions_len;
+
+    ukey_get_actions(ukey, &actions, &actions_len);
+    format_flow(ds, &ukey->ufid, ukey->ufid_present, ukey->key,
+                ukey->key_len, ukey->mask, ukey->mask_len, actions,
+                actions_len, &snap->stats, snap->dp_layer, snap->offloaded,
+                portno_names);
+}
+
+/* Stores the ukeys of 'umap' in '*ukeys', which has room for '*allocated'
+ * and grows as needed, and returns how many there are.
+ *
+ * Iterating a cmap while another thread inserts into it may skip some nodes
+ * and repeat others, so this holds the mutex that handlers take to insert,
+ * but only to copy the pointers.  The ukeys stay valid until the caller
+ * quiesces; one deleted in the meantime is no longer UKEY_OPERATIONAL. */
+static size_t
+umap_collect(struct umap *umap, struct udpif_key ***ukeys, size_t *allocated)
+    OVS_EXCLUDED(umap->mutex)
+{
+    struct udpif_key *ukey;
+    size_t n = 0;
+
+    ovs_mutex_lock(&umap->mutex);
+    CMAP_FOR_EACH (ukey, cmap_node, &umap->cmap) {
+        if (n >= *allocated) {
+            *ukeys = x2nrealloc(*ukeys, allocated, sizeof **ukeys);
+        }
+        (*ukeys)[n++] = ukey;
+    }
+    ovs_mutex_unlock(&umap->mutex);
+    return n;
+}
+
+/* Returns the udpif named 'dp_name', or the only one if 'dp_name' is NULL.
+ * On failure, replies to 'conn' with an error and returns NULL. */
+static struct udpif *
+upcall_unixctl_find_udpif(struct unixctl_conn *conn, const char *dp_name)
+{
+    struct udpif *udpif;
+
+    if (dp_name) {
+        LIST_FOR_EACH (udpif, list_node, &all_udpifs) {
+            if (!strcmp(dp_name, dpif_name(udpif->dpif))
+                || !strcmp(dp_name, dpif_base_name(udpif->dpif))) {
+                return udpif;
+            }
+        }
+        unixctl_command_reply_error(conn, "no such datapath");
+        return NULL;
+    }
+    if (ovs_list_is_singleton(&all_udpifs)) {
+        return OBJECT_CONTAINING(ovs_list_front(&all_udpifs), udpif,
+                                 list_node);
+    }
+    unixctl_command_reply_error(conn, ovs_list_is_empty(&all_udpifs)
+                                      ? "no datapaths exist"
+                                      : "multiple datapaths, specify one");
+    return NULL;
+}
+
+static void
+udpif_portno_names_init(struct udpif *udpif, struct hmap *portno_names)
+{
+    struct dpif_port_dump port_dump;
+    struct dpif_port dpif_port;
+
+    hmap_init(portno_names);
+    DPIF_PORT_FOR_EACH (&dpif_port, &port_dump, udpif->dpif) {
+        odp_portno_names_set(portno_names, dpif_port.port_no,
+                             dpif_port.name);
+    }
+}
+
+static void
+udpif_portno_names_destroy(struct hmap *portno_names)
+{
+    odp_portno_names_destroy(portno_names);
+    hmap_destroy(portno_names);
+}
+
+/* Prints the datapath flows known to the revalidators of a datapath, in the
+ * same format as "dpctl/dump-flows -m".
+ *
+ * Unlike "dpctl/dump-flows", this does not dump the datapath.  It walks the
+ * ukeys that the revalidators already maintain, so the cost does not include
+ * a full kernel or TC dump.  Only ukeys whose flow is installed in the
+ * datapath are printed.  Their statistics are the ones read during the last
+ * revalidation round, so a flow installed since then shows none yet. */
+static void
+upcall_unixctl_dump_ukeys(struct unixctl_conn *conn, int argc,
+                          const char *argv[], void *aux OVS_UNUSED)
+{
+    struct udpif *udpif;
+
+    udpif = upcall_unixctl_find_udpif(conn, argc > 1 ? argv[1] : NULL);
+    if (!udpif) {
+        return;
+    }
+
+    /* Formatted by the watch thread, like upcall/watch-ukeys replies, so
+     * that a large dump does not stall the main thread. */
+    struct watch_job *job = xzalloc(sizeof *job);
+
+    job->conn = conn;
+    job->dump = true;
+    udpif_portno_names_init(udpif, &job->portno_names);
+    ds_init(&job->reply);
+    udpif_watch_queue(udpif, job);
+}
+
+/* Formats into 'ds' the reply to upcall/dump-ukeys.  Runs in the watch
+ * thread. */
+static void
+dump_ukeys_format(struct udpif *udpif, struct ds *ds,
+                  const struct hmap *portno_names)
+{
+    unsigned int pmd_id = PMD_ID_NULL;
+    struct udpif_key **ukeys = NULL;
+    size_t allocated = 0;
+
+    for (size_t i = 0; i < N_UMAPS; i++) {
+        size_t n = umap_collect(&udpif->ukeys[i], &ukeys, &allocated);
+
+        for (size_t j = 0; j < n; j++) {
+            struct udpif_key *ukey = ukeys[j];
+            struct ukey_snapshot snap;
+
+            ukey_snapshot(ukey, &snap);
+            if (snap.state != UKEY_OPERATIONAL) {
+                continue;
+            }
+
+            /* Same per-PMD separator as "dpctl/dump-flows".  Ukeys are not
+             * grouped by PMD, so with a userspace datapath a separator may
+             * appear more than once for the same PMD. */
+            if (ukey->pmd_id != pmd_id) {
+                if (ukey->pmd_id == NON_PMD_CORE_ID) {
+                    ds_put_cstr(ds, "flow-dump from the main thread:\n");
+                } else {
+                    ds_put_format(ds, "flow-dump from pmd on cpu core: %u\n",
+                                  ukey->pmd_id);
+                }
+                pmd_id = ukey->pmd_id;
+            }
+            ukey_format(ds, ukey, &snap, portno_names);
+        }
+
+        /* No ukey of this umap is used past here. */
+        ovsrcu_quiesce();
+    }
+    free(ukeys);
+}
+
+enum watch_op {
+    WATCH_NONE,
+    WATCH_NEW,
+    WATCH_MOD,
+};
+
+/* Takes a snapshot of 'ukey' and returns what a watch reply that covers the
+ * rounds before 'seq' says about it: "new" for a flow dumped in an ended
+ * round that the watcher has not seen (all of them on 'resync'), "mod" for
+ * a flow it has seen whose statistics changed since 'since'.  A flow
+ * reported as "new" is marked under the same lock as the state check, so
+ * that its deletion, which changes the state first, is reported as known. */
+static enum watch_op
+watch_ukey_op(struct udpif *udpif, struct udpif_key *ukey, uint64_t since,
+              uint64_t seq, bool resync, struct ukey_snapshot *snap)
+    OVS_EXCLUDED(ukey->mutex)
+{
+    enum watch_op op = WATCH_NONE;
+
+    ovs_mutex_lock(&ukey->mutex);
+    ukey_snapshot__(ukey, snap);
+    if (snap->state == UKEY_OPERATIONAL && snap->op_seq
+        && snap->op_seq < seq) {
+        if (resync || !watch_ukey_reported(udpif, ukey)) {
+            ukey->watch_seq = seq;
+            op = WATCH_NEW;
+        } else if (snap->stats_seq >= since && snap->stats_seq < seq) {
+            op = WATCH_MOD;
+        }
+    }
+    ovs_mutex_unlock(&ukey->mutex);
+    return op;
+}
+
+/* Starts a "new", "mod" or "del" line of a watch reply. */
+static void
+watch_put_op(struct ds *ds, const char *op, unsigned int pmd_id)
+{
+    ds_put_cstr(ds, op);
+    ds_put_char(ds, ' ');
+    if (pmd_id == NON_PMD_CORE_ID) {
+        ds_put_cstr(ds, "pmd:main, ");
+    } else if (pmd_id != PMD_ID_NULL) {
+        ds_put_format(ds, "pmd:%u, ", pmd_id);
+    }
+}
+
+static void
+watch_job_destroy(struct watch_job *job)
+{
+    ds_destroy(&job->reply);
+    udpif_portno_names_destroy(&job->portno_names);
+    free(job);
+}
+
+/* Removes from 'watch_jobs' and returns a job that can be answered now that
+ * 'dump_seq' is 'seq': a dump, or a watch with an ended round after its
+ * 'since' or, for a resync, one fully covered by the log.  Returns NULL if
+ * there is none, with '*waiting' set if some job waits for a round to end. */
+static struct watch_job *
+watch_job_take(struct udpif *udpif, uint64_t seq, bool *waiting)
+{
+    struct watch_job *job, *found = NULL;
+
+    *waiting = false;
+    ovs_mutex_lock(&udpif->watch_mutex);
+    LIST_FOR_EACH (job, list_node, &udpif->watch_jobs) {
+        if (job->dump
+            || (job->resync ? seq >= udpif->watch_log_start
+                            : job->since < seq)) {
+            ovs_list_remove(&job->list_node);
+            found = job;
+            break;
+        }
+        *waiting = true;
+    }
+    ovs_mutex_unlock(&udpif->watch_mutex);
+    return found;
+}
+
+static void *
+udpif_watch_thread(void *udpif_)
+{
+    struct udpif *udpif = udpif_;
+
+    while (!latch_is_set(&udpif->watch_exit_latch)) {
+        uint64_t jobs_seqno = seq_read(udpif->watch_jobs_seq);
+        uint64_t seq = seq_read(udpif->dump_seq);
+        struct watch_job *job;
+        bool waiting;
+
+        job = watch_job_take(udpif, seq, &waiting);
+        if (job) {
+            if (job->dump) {
+                dump_ukeys_format(udpif, &job->reply, &job->portno_names);
+            } else {
+                watch_reply(udpif, job);
+                /* The watcher stays active for WATCH_IDLE_MSEC from the
+                 * reply, however long it took to format. */
+                atomic_store_relaxed(&udpif->watch_last_msec, time_msec());
+                atomic_count_dec(&udpif->watch_n_jobs);
+            }
+            ovs_mutex_lock(&udpif->watch_mutex);
+            ovs_list_push_back(&udpif->watch_done, &job->list_node);
+            ovs_mutex_unlock(&udpif->watch_mutex);
+            seq_change(udpif->watch_done_seq);
+            continue;
+        }
+        if (waiting) {
+            seq_wait(udpif->dump_seq, seq);
+        }
+        seq_wait(udpif->watch_jobs_seq, jobs_seqno);
+        latch_wait(&udpif->watch_exit_latch);
+        poll_block();
+    }
+    return NULL;
+}
+
+/* Queues 'job' for the watch thread, which is started on first use. */
+static void
+udpif_watch_queue(struct udpif *udpif, struct watch_job *job)
+{
+    if (!udpif->watch_thread_running) {
+        udpif->watch_thread = ovs_thread_create("watch", udpif_watch_thread,
+                                                udpif);
+        udpif->watch_thread_running = true;
+    }
+    ovs_mutex_lock(&udpif->watch_mutex);
+    ovs_list_push_back(&udpif->watch_jobs, &job->list_node);
+    ovs_mutex_unlock(&udpif->watch_mutex);
+    seq_change(udpif->watch_jobs_seq);
+}
+
+/* Stops the watch thread and fails the requests it has not answered. */
+static void
+udpif_watch_stop(struct udpif *udpif)
+{
+    struct ovs_list jobs = OVS_LIST_INITIALIZER(&jobs);
+    struct watch_job *job;
+
+    if (udpif->watch_thread_running) {
+        latch_set(&udpif->watch_exit_latch);
+        xpthread_join(udpif->watch_thread, NULL);
+        udpif->watch_thread_running = false;
+    }
+
+    ovs_mutex_lock(&udpif->watch_mutex);
+    ovs_list_push_back_all(&jobs, &udpif->watch_jobs);
+    ovs_list_push_back_all(&jobs, &udpif->watch_done);
+    ovs_mutex_unlock(&udpif->watch_mutex);
+    LIST_FOR_EACH_POP (job, list_node, &jobs) {
+        unixctl_command_reply_error(job->conn, "datapath destroyed");
+        watch_job_destroy(job);
+    }
+}
+
+/* Formats in 'job->reply' what changed in 'udpif' since round 'job->since',
+ * or a full snapshot if 'job->resync'.  Only rounds that have ended are
+ * reported, so the next request continues where this reply stops.  The
+ * deletions reported are removed from the log.  Runs in the watch thread. */
+static void
+watch_reply(struct udpif *udpif, struct watch_job *job)
+{
+    uint64_t seq = seq_read(udpif->dump_seq);
+    const struct hmap *portno_names = &job->portno_names;
+    struct ds ds = DS_EMPTY_INITIALIZER;
+    uint64_t since = job->since;
+    bool resync = job->resync;
+
+    struct watch_del *dels = NULL;
+    size_t n_dels = 0;
+
+    /* Take out the deletions of the ended rounds.  The log is in round
+     * order, so they are a prefix of it.  In the same critical section,
+     * check that the log covers 'since': it may have overflowed while the
+     * request waited, and a 'since' other than the last reply's means that
+     * reply was lost, with the deletions it took out.  Either way the
+     * watcher has to resync. */
+    ovs_mutex_lock(&udpif->watch_mutex);
+    if (since < udpif->watch_log_start || since > seq
+        || since != udpif->watch_last_seq) {
+        resync = true;
+    }
+    while (n_dels < udpif->n_watch_dels
+           && udpif->watch_dels[n_dels].del_seq < seq) {
+        n_dels++;
+    }
+    if (n_dels) {
+        dels = xmemdup(udpif->watch_dels, n_dels * sizeof *dels);
+        memmove(udpif->watch_dels, &udpif->watch_dels[n_dels],
+                (udpif->n_watch_dels - n_dels) * sizeof *dels);
+        udpif->n_watch_dels -= n_dels;
+    }
+    udpif->watch_last_seq = seq;
+    ovs_mutex_unlock(&udpif->watch_mutex);
+
+    ds_put_format(&ds, "seq:%"PRIu64"\n", seq);
+    if (resync) {
+        /* A new watcher session: no flow has been reported to it yet. */
+        atomic_store_relaxed(&udpif->watch_session, seq);
+        ds_put_cstr(&ds, "resync\n");
+    }
+
+    /* Flows deleted in the ended rounds, formatted outside the lock so that
+     * revalidators deleting flows don't wait on us.  They come before the
+     * flows still in the datapath: a flow deleted and then installed again
+     * has the same ufid, and the client must see the "del" first. */
+
+    for (size_t i = 0; i < n_dels; i++) {
+        struct watch_del *del = &dels[i];
+
+        if (!resync) {
+            if (!del->stats.n_packets) {
+                del->stats.used = 0;
+            }
+            watch_put_op(&ds, "del", del->pmd_id);
+            if (del->def) {
+                /* The watcher has not seen this flow: print all of it. */
+                const struct nlattr *key = del->def->data;
+                const struct nlattr *mask = ofpbuf_at(del->def, del->key_len,
+                                                      del->mask_len);
+                const struct nlattr *actions = ofpbuf_at(
+                    del->def, del->key_len + del->mask_len, 0);
+                size_t actions_len = del->def->size - del->key_len
+                                     - del->mask_len;
+
+                format_flow(&ds, &del->ufid, true, key, del->key_len,
+                            mask, del->mask_len, actions, actions_len,
+                            &del->stats, del->dp_layer, del->offloaded,
+                            portno_names);
+            } else {
+                odp_format_ufid(&del->ufid, &ds);
+                ds_put_cstr(&ds, ", ");
+                format_flow_stats(&ds, &del->stats, del->dp_layer,
+                                  del->offloaded);
+                ds_put_char(&ds, '\n');
+            }
+        }
+        ofpbuf_delete(del->def);
+    }
+    free(dels);
+
+    /* Flows still in the datapath.  A ukey first dumped, or changed, in a
+     * round that has not ended is left for the next reply. */
+    struct udpif_key **ukeys = NULL;
+    size_t allocated = 0;
+
+    for (size_t i = 0; i < N_UMAPS; i++) {
+        size_t n = umap_collect(&udpif->ukeys[i], &ukeys, &allocated);
+
+        for (size_t j = 0; j < n; j++) {
+            struct udpif_key *ukey = ukeys[j];
+            struct ukey_snapshot snap;
+            enum watch_op op;
+
+            op = watch_ukey_op(udpif, ukey, since, seq, resync, &snap);
+            if (op == WATCH_NEW) {
+                watch_put_op(&ds, "new", ukey->pmd_id);
+                ukey_format(&ds, ukey, &snap, portno_names);
+            } else if (op == WATCH_MOD) {
+                watch_put_op(&ds, "mod", ukey->pmd_id);
+                odp_format_ufid(&ukey->ufid, &ds);
+                ds_put_cstr(&ds, ", ");
+                format_flow_stats(&ds, &snap.stats, snap.dp_layer,
+                                  snap.offloaded);
+                ds_put_char(&ds, '\n');
+            }
+        }
+
+        /* No ukey of this umap is used past here.  Let RCU free what the
+         * revalidators released, a long reply would otherwise hold it. */
+        ovsrcu_quiesce();
+    }
+
+    free(ukeys);
+    job->reply = ds;
+}
+
+/* upcall/watch-ukeys [client=NAME] [since=SEQ] [dp]
+ *
+ * Like upcall/dump-ukeys, but returns only what changed since the reply that
+ * returned SEQ, in the manner of an OVSDB monitor.  The first line of a reply
+ * is "seq:N", the value to pass as 'since' in the next request.  Then:
+ *
+ *   resync             This reply is a full snapshot: forget all flows.
+ *                      Sent when 'since' is missing, unknown or too old.
+ *   new FLOW           A flow, in "dpctl/dump-flows -m" format.
+ *   mod ufid:U, STATS  New statistics of a flow already reported.
+ *   del ufid:U, STATS  A deleted flow and its final statistics.
+ *   del FLOW           A deleted flow that was never reported, in full.
+ *
+ * A request for the current round waits until it ends, so a watcher calls
+ * this in a loop and gets one reply per revalidation round.  Lines are
+ * at-least-once: treat "new" and "mod" as upserts and "del" as
+ * delete-if-present, applied in order.  'since' must be the seq of the
+ * latest reply: if that reply was lost, so were the deletions it took out
+ * of the log, and the watcher gets a resync.
+ *
+ * Deleted flows are logged only while a request waits or the last reply was
+ * within WATCH_IDLE_MSEC.  The replies take them out of the log, so there is
+ * one watcher per datapath: while it is active, requests with another NAME
+ * (default empty) fail without touching the log. */
+static void
+upcall_unixctl_watch_ukeys(struct unixctl_conn *conn, int argc,
+                           const char *argv[], void *aux OVS_UNUSED)
+{
+    const char *dp_name = NULL;
+    const char *client = "";
+    unsigned long long int since = 0;
+
+    for (int i = 1; i < argc; i++) {
+        if (!strncmp(argv[i], "since=", 6)) {
+            if (!str_to_ullong(argv[i] + 6, 10, &since)) {
+                unixctl_command_reply_error(conn, "invalid since");
+                return;
+            }
+        } else if (!strncmp(argv[i], "client=", 7)) {
+            client = argv[i] + 7;
+        } else {
+            dp_name = argv[i];
+        }
+    }
+
+    struct udpif *udpif = upcall_unixctl_find_udpif(conn, dp_name);
+    if (!udpif) {
+        return;
+    }
+
+    uint64_t seq = seq_read(udpif->dump_seq);
+    bool was_active = udpif_watch_active(udpif);
+    uint64_t log_start;
+
+    /* Replies take deletions out of the log, so a second watcher would
+     * silently take them from the first.  Refuse it, before it touches any
+     * watch state. */
+    if (was_active && udpif->watch_owner
+        && strcmp(udpif->watch_owner, client)) {
+        char *error = xasprintf("datapath watched by client \"%s\", "
+                                "use upcall/dump-ukeys for a snapshot",
+                                udpif->watch_owner);
+        unixctl_command_reply_error(conn, error);
+        free(error);
+        return;
+    }
+    free(udpif->watch_owner);
+    udpif->watch_owner = xstrdup(client);
+
+    atomic_store_relaxed(&udpif->watch_last_msec, time_msec());
+    ovs_mutex_lock(&udpif->watch_mutex);
+    if (!was_active) {
+        /* Deletions in the current round may have happened before logging
+         * started, so the log is complete only from the next round on. */
+        watch_log_clear(udpif);
+        udpif->watch_log_start = seq + 1;
+    }
+    log_start = udpif->watch_log_start;
+    ovs_mutex_unlock(&udpif->watch_mutex);
+
+    bool resync = !since || since < log_start || since > seq;
+
+    /* Formatting a reply can take long with many flows, so it is left to
+     * the watch thread, and the main thread only sends it (udpif_run()). */
+    struct watch_job *job = xzalloc(sizeof *job);
+
+    job->conn = conn;
+    job->since = since;
+    job->resync = resync;
+    udpif_portno_names_init(udpif, &job->portno_names);
+    ds_init(&job->reply);
+    atomic_count_inc(&udpif->watch_n_jobs);
+    udpif_watch_queue(udpif, job);
 }
 
 
